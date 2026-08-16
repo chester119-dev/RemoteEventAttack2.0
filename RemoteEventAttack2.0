@@ -1,0 +1,288 @@
+--[[
+    RemoteSpy v2 — Auditoria de Remotes (estilo SimpleSpy)
+    Requer executor: hookmetamethod / getnamecallmethod / newcclosure / checkcaller
+    - Dedupe : cada remote logado UMA vez (na primeira chamada capturada)
+    - Toggle : Shift + Ctrl + F3 (liga/desliga, esconde/mostra painel)
+    - Console: text art "REMOTESPY" no console do ROBlOX (F9), via print()
+    USE APENAS EM JOGOS/AMBIENTES QUE VOCE CONTROLA.
+]]
+
+local UserInputService = game:GetService("UserInputService")
+
+-- ============ APIs DO EXECUTOR ============
+local hookMethod  = hookmetamethod  or function() error("hookmetamethod nao disponivel") end
+local getNamecall = getnamecallmethod or function() return nil end
+local newCClosure = newcclosure or function(f) return f end
+local checkCaller = checkcaller or function() return false end
+
+-- ============ CONFIG / ESTADO ============
+local ENABLED      = true
+local captureCount = 0
+local captured     = {}   -- dedupe: chave = instancia do remote
+
+local CONFIG = {
+    ToggleKey      = Enum.KeyCode.F3,
+    RequireShift   = true,
+    RequireCtrl    = true,
+    Methods        = { FireServer = true, InvokeServer = true },
+    RemoteContains = "",   -- "" = tudo; ex: "Trade,Shop" p/ filtrar por nome
+    MaxArgsShown   = 14,
+    SkipCaller     = true, -- ignora chamadas vindas do proprio executor
+    ShowSource     = true, -- tenta pegar script:linha de origem
+    LogToConsole   = true, -- imprime cada remote unico no console do Roblox (F9)
+}
+
+-- ============ TEXT ART (console do Roblox / F9) ============
+-- O console do Roblox usa fonte monoespaçada, entao o ASCII alinha certinho.
+local LETTERS = {
+    R = { "##### ", "#   # ", "#   # ", "####  ", "#  #  ", "#   # " },
+    E = { "##### ", "#     ", "#     ", "####  ", "#     ", "##### " },
+    M = { "#   # ", "## ## ", "# # # ", "#   # ", "#   # ", "#   # " },
+    O = { "##### ", "#   # ", "#   # ", "#   # ", "#   # ", "##### " },
+    T = { "##### ", "  #   ", "  #   ", "  #   ", "  #   ", "  #   " },
+    S = { "##### ", "#     ", "####  ", "    # ", "#   # ", "##### " },
+    P = { "##### ", "#   # ", "####  ", "#     ", "#     ", "#     " },
+    Y = { "#   # ", "#   # ", "# # # ", " ###  ", "  #   ", "  #   " },
+}
+
+local function makeBanner(word)
+    local rows = {}
+    for r = 1, 6 do
+        local line = ""
+        for i = 1, #word do
+            local cell = LETTERS[word:sub(i, i)]
+            line = line .. (cell and cell[r] or "      ") .. " "
+        end
+        rows[r] = line
+    end
+    return table.concat(rows, "\n")
+end
+
+local function printBanner()
+    local line = string.rep("=", 66)
+    print(line)
+    print(makeBanner("REMOTESPY"))
+    print("  RemoteSpy v2 - hook __namecall | dedupe | toggle")
+    print("  Shift+Ctrl+F3 : liga/desliga     status: ATIVO")
+    print("  >>> aguardando chamadas FireServer/InvokeServer... <<<")
+    print(line)
+end
+
+-- ============ SERIALIZACAO PROFUNDA ============
+local function serialize(v, depth, seen)
+    depth = depth or 0
+    if depth > 6 then return "...(profundidade)" end
+    seen = seen or {}
+    local t = type(v)
+    if t == "number" then
+        return string.format("%.4g", v)
+    elseif t == "string" then
+        if #v > 120 then return ("\"%s...\" (%d chars)"):format(v:sub(1, 120), #v) end
+        return ("\"%s\""):format(v)
+    elseif t == "boolean" or t == "nil" then
+        return tostring(v)
+    elseif t == "table" then
+        if seen[v] then return "{...recursivo}" end
+        seen[v] = true
+        local parts = {}
+        for k, val in pairs(v) do
+            parts[#parts + 1] = ("%s=%s"):format(serialize(k, depth + 1, seen), serialize(val, depth + 1, seen))
+            if #parts >= 10 then parts[#parts + 1] = "..."; break end
+        end
+        return "{" .. table.concat(parts, ", ") .. "}"
+    elseif t == "userdata" then
+        local cn = typeof(v)
+        if cn == "Instance" then
+            return ("Instance:%s"):format(v:GetFullName())
+        elseif cn == "Vector3" then
+            return ("Vector3(%.1f, %.1f, %.1f)"):format(v.X, v.Y, v.Z)
+        elseif cn == "CFrame" then
+            local p = v.Position
+            return ("CFrame(%.1f, %.1f, %.1f)"):format(p.X, p.Y, p.Z)
+        elseif cn == "Color3" then
+            return ("Color3(%.2f, %.2f, %.2f)"):format(v.R, v.G, v.B)
+        elseif cn == "UDim2" then
+            return ("UDim2(%.0f,%.0f,%.0f,%.0f)"):format(v.X.Scale, v.X.Offset, v.Y.Scale, v.Y.Offset)
+        elseif cn == "EnumItem" then
+            return ("Enum.%s.%s"):format(tostring(v.EnumType):match("Enum.(%w+)") or "?", v.Name)
+        elseif cn == "Vector2" then
+            return ("Vector2(%.1f, %.1f)"):format(v.X, v.Y)
+        elseif cn == "Ray" then
+            return ("Ray(origem=%.0f,%.0f,%.0f)"):format(v.Origin.X, v.Origin.Y, v.Origin.Z)
+        else
+            return cn
+        end
+    end
+    return t
+end
+
+-- ============ GUI DE LOG ============
+local function makeGui()
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "RemoteSpyGui"
+    sg.ResetOnSpawn = false
+    sg.IgnoreGuiInset = true
+    sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+    local frame = Instance.new("Frame")
+    frame.Size = UDim2.new(0, 480, 0, 340)
+    frame.Position = UDim2.new(1, -500, 0, 20)
+    frame.BackgroundColor3 = Color3.fromRGB(12, 12, 18)
+    frame.BackgroundTransparency = 0.1
+    frame.BorderSizePixel = 0
+    frame.Parent = sg
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, 0, 0, 26)
+    title.BackgroundColor3 = Color3.fromRGB(22, 22, 34)
+    title.Text = "RemoteSpy - ATIVO (Shift+Ctrl+F3 p/ pausar)"
+    title.TextColor3 = Color3.fromRGB(220, 220, 255)
+    title.Font = Enum.Font.Code
+    title.TextSize = 14
+    title.Parent = frame
+
+    local counter = Instance.new("TextLabel")
+    counter.Size = UDim2.new(1, 0, 0, 16)
+    counter.Position = UDim2.new(0, 0, 0, 26)
+    counter.BackgroundTransparency = 1
+    counter.Text = "remotes unicos capturados: 0"
+    counter.TextColor3 = Color3.fromRGB(120, 220, 160)
+    counter.Font = Enum.Font.Code
+    counter.TextSize = 11
+    counter.Parent = frame
+
+    local scroller = Instance.new("ScrollingFrame")
+    scroller.Position = UDim2.new(0, 0, 0, 42)
+    scroller.Size = UDim2.new(1, 0, 1, -42)
+    scroller.BackgroundTransparency = 1
+    scroller.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    scroller.ScrollBarThickness = 4
+    scroller.Parent = frame
+
+    local layout = Instance.new("UIListLayout")
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    layout.Padding = UDim.new(0, 2)
+    layout.Parent = scroller
+
+    local entryPairs = {}
+    local function addEntry(remote, method, argsStr, source)
+        local head = Instance.new("TextLabel")
+        head.Size = UDim2.new(1, 0, 0, 16)
+        head.BackgroundTransparency = 1
+        head.TextXAlignment = Enum.TextXAlignment.Left
+        head.Font = Enum.Font.Code
+        head.TextSize = 11
+        head.TextColor3 = Color3.fromRGB(230, 230, 255)
+        head.Text = ("%s:%s  <- %s"):format(remote:GetFullName(), method, source or "?")
+        head.Parent = scroller
+
+        local args = Instance.new("TextLabel")
+        args.Size = UDim2.new(1, 0, 0, 16)
+        args.BackgroundTransparency = 1
+        args.TextXAlignment = Enum.TextXAlignment.Left
+        args.Font = Enum.Font.Code
+        args.TextSize = 10
+        args.TextColor3 = Color3.fromRGB(140, 180, 255)
+        args.Text = argsStr
+        args.TextTruncate = Enum.TextTruncate.AtEnd
+        args.Parent = scroller
+
+        entryPairs[#entryPairs + 1] = { head, args }
+        if #entryPairs > 80 then -- limita a 80 entradas (160 labels)
+            local old = table.remove(entryPairs, 1)
+            if old then pcall(function() old[1]:Destroy() old[2]:Destroy() end) end
+        end
+    end
+
+    return sg, addEntry, title, counter
+end
+
+local sg, addEntry, title, counter = makeGui()
+sg.Parent = game:GetService("CoreGui")
+
+-- ============ FILTRO ============
+local function passFilter(name, method)
+    if not CONFIG.Methods[method] then return false end
+    if CONFIG.RemoteContains == "" then return true end
+    for part in CONFIG.RemoteContains:gmatch("[^,]+") do
+        if name:find(part, 1, true) then return true end
+    end
+    return false
+end
+
+-- ============ O HOOK (com dedupe) ============
+local oldNamecall = hookMethod(game, "__namecall", newCClosure(function(self, ...)
+    -- desligado: passagem direta, custo minimo
+    if not ENABLED then return oldNamecall(self, ...) end
+
+    local method = getNamecall() -- PRIMEIRO, antes de qualquer outra chamada
+
+    if (method == "FireServer" or method == "InvokeServer")
+    and not captured[self]                     -- DEDUPE
+    and passFilter(self.Name, method)
+    and not (CONFIG.SkipCaller and checkCaller()) then
+
+        captured[self] = true  -- marca ANTES do log (evita reentrancia)
+        captureCount = captureCount + 1
+
+        pcall(function()
+            local n = select("#", ...)
+            local parts = {}
+            for i = 1, math.min(n, CONFIG.MaxArgsShown) do
+                parts[i] = serialize((select(i, ...)))
+            end
+
+            local source
+            if CONFIG.ShowSource then
+                local ok2, src, line = pcall(debug.info, 2, "sl")
+                if ok2 and type(src) == "string" then
+                    local file = src:match("([^/\\]+)%.lua$")
+                    source = (file or src) .. ":" .. tostring(line or 0)
+                end
+            end
+
+            addEntry(self, method, table.concat(parts, ", "), source)
+            counter.Text = ("remotes unicos capturados: %d"):format(captureCount)
+
+            if CONFIG.LogToConsole then
+                print(("[+] %s:%s"):format(self:GetFullName(), method))
+                if source then print(("    <- %s"):format(source)) end
+            end
+        end)
+    end
+
+    return oldNamecall(self, ...)
+end))
+
+-- ============ TOGGLE: Shift + Ctrl + F3 ============
+local lastToggle = 0
+local function toggle()
+    local now = os.clock()
+    if now - lastToggle < 0.35 then return end -- debounce
+    lastToggle = now
+
+    ENABLED = not ENABLED
+    sg.Enabled = ENABLED
+    title.Text = ENABLED
+        and "RemoteSpy - ATIVO (Shift+Ctrl+F3 p/ pausar)"
+        or  "RemoteSpy - PAUSADO (Shift+Ctrl+F3 p/ retomar)"
+
+    print(("[RemoteSpy] %s | remotes unicos: %d")
+        :format(ENABLED and "ATIVO" or "PAUSADO", captureCount))
+end
+
+UserInputService.InputBegan:Connect(function(input)
+    if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+    if input.KeyCode ~= CONFIG.ToggleKey then return end
+    if CONFIG.RequireShift
+        and not (UserInputService:IsKeyDown(Enum.KeyCode.LeftShift)
+              or UserInputService:IsKeyDown(Enum.KeyCode.RightShift)) then return end
+    if CONFIG.RequireCtrl
+        and not (UserInputService:IsKeyDown(Enum.KeyCode.LeftControl)
+              or UserInputService:IsKeyDown(Enum.KeyCode.RightControl)) then return end
+    toggle()
+end)
+
+-- ============ ARRANQUE ============
+printBanner()
+print("[RemoteSpy v2] Hook ativo. Shift+Ctrl+F3 para ligar/desligar. Dedupe por remote ATIVO.")
